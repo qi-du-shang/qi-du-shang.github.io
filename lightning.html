@@ -1,0 +1,1056 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Lightning · Three.js</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden}
+  html{height:100%}
+  body{height:100vh;height:100dvh}     /* 移动端地址栏收放时不留白 */
+  canvas{
+    display:block;width:100%;height:100%;
+    touch-action:none;                 /* 手机上不要双击缩放/滚动 */
+    -webkit-tap-highlight-color:transparent;
+    user-select:none;-webkit-user-select:none;
+  }
+  #hint{
+    position:fixed;left:50%;bottom:calc(18px + env(safe-area-inset-bottom,0px));
+    transform:translateX(-50%);
+    font:clamp(11px,2.6vw,13px)/1.6 ui-monospace,SFMono-Regular,Menlo,monospace;
+    color:#4f5a78;letter-spacing:.12em;white-space:nowrap;
+    pointer-events:none;transition:opacity .9s ease;
+    max-width:92vw;text-align:center;
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<canvas id="c"></canvas>
+<div id="hint"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
+import { OutputPass } from 'three/addons/postprocessing/OutputPass.js';
+
+/* ============================================================
+   尺度设定（真实量级，1 单位 ≈ 1 米）
+   地面 y=0 ｜ 相机眼高 60 ｜ 山 4.2km 外、高 130~215
+   云底 y=4.2km、距 8.6km ｜ 落点 9.8km 外
+   反算仰角：云底 26°、落点 0.1°、山脊 2.4°
+   在 fov 42° 下，闪电占屏高约 62%，与实拍雷暴照片比例一致
+   ============================================================ */
+const EYE_Y = 60;
+const CLOUD_Y = 4200;
+const BOLT_TOP_Z = -8600;
+const BOLT_LAND_Z = -9800;
+const RIDGE_Z = -4200;
+const FOV = 42;
+const LOOK_Y = 240;
+
+const canvas = document.getElementById('c');
+
+/* 手机和平板：像素比压到 1.5、体积云步数减到 14、雨丝减半。
+   22 步 raymarching 在移动 GPU 上跑不动，会掉到十几帧。 */
+const COARSE = (function () {
+  const ua = navigator.userAgent || '';
+  return (navigator.maxTouchPoints > 1 && /Android|iPhone|iPad|Mobile/i.test(ua))
+      || /Android|iPhone|iPad/i.test(ua);
+})();
+const PERF = COARSE
+  ? { dpr: 1.5, nstep: 14, rain: 700 }
+  : { dpr: 2.0, nstep: 22, rain: 1300 };
+
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: false, alpha: false, powerPreference: 'high-performance' });
+renderer.setPixelRatio(Math.min(PERF.dpr, window.devicePixelRatio || 1));
+renderer.setSize(canvas.clientWidth || window.innerWidth, canvas.clientHeight || window.innerHeight, false);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.0;
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x000000);
+
+const camera = new THREE.PerspectiveCamera(FOV, (canvas.clientWidth || window.innerWidth) / (canvas.clientHeight || window.innerHeight), 1, 90000);
+camera.position.set(0, EYE_Y, 0);
+camera.lookAt(0, LOOK_Y, -10000);
+
+const rnd = (a, b) => a + Math.random() * (b - a);
+
+/* ============================================================
+   1. 天空穹顶：真体积云（raymarching 云层）
+   云底 CBASE=4.2km，厚 CTH=2.2km；视线与上下界求交后逐步采样
+   ============================================================ */
+
+/* 3D 噪声贴图：64³，RGBA 四通道 = 四个尺度的可平铺值噪声（一格 = 14km 周期） */
+const noise3D = (function () {
+  const N = 64;
+  const LV = [4, 8, 16, 32];          // 四通道的格点数，越大越细
+  const data = new Uint8Array(N * N * N * 4);
+  const sm = t => t * t * (3 - 2 * t);
+  const wi = (i, L) => (i % L + L) % L;
+
+  function idx(L, i, j, k) { return (wi(k, L) * L + wi(j, L)) * L + wi(i, L); }
+
+  function tril(g, L, fx, fy, fz) {
+    const ix = Math.floor(fx), iy = Math.floor(fy), iz = Math.floor(fz);
+    const tx = sm(fx - ix), ty = sm(fy - iy), tz = sm(fz - iz);
+    const m = (a, b, t) => a + (b - a) * t;
+    const c00 = m(g[idx(L, ix, iy, iz)],         g[idx(L, ix + 1, iy, iz)],         tx);
+    const c10 = m(g[idx(L, ix, iy + 1, iz)],     g[idx(L, ix + 1, iy + 1, iz)],     tx);
+    const c01 = m(g[idx(L, ix, iy, iz + 1)],     g[idx(L, ix + 1, iy, iz + 1)],     tx);
+    const c11 = m(g[idx(L, ix, iy + 1, iz + 1)], g[idx(L, ix + 1, iy + 1, iz + 1)], tx);
+    return m(m(c00, c10, ty), m(c01, c11, ty), tz);
+  }
+
+  for (let ch = 0; ch < 4; ch++) {
+    const L = LV[ch];
+    const g = new Float32Array(L * L * L);
+    for (let i = 0; i < g.length; i++) g[i] = Math.random();
+    for (let z = 0; z < N; z++) {
+      for (let y = 0; y < N; y++) {
+        for (let x = 0; x < N; x++) {
+          const v = tril(g, L, x * L / N, y * L / N, z * L / N);
+          data[((z * N + y) * N + x) * 4 + ch] = Math.round(v * 255);
+        }
+      }
+    }
+  }
+
+  const tex = new THREE.Data3DTexture(data, N, N, N);
+  tex.format = THREE.RGBAFormat;
+  tex.type = THREE.UnsignedByteType;
+  tex.minFilter = THREE.LinearFilter;
+  tex.magFilter = THREE.LinearFilter;
+  tex.wrapS = tex.wrapT = THREE.RepeatWrapping;
+  tex.wrapR = THREE.RepeatWrapping;
+  tex.generateMipmaps = false;
+  tex.needsUpdate = true;
+  return tex;
+})();
+
+const skyMat = new THREE.ShaderMaterial({
+  glslVersion: THREE.GLSL3,
+  uniforms: {
+    uNoise: { value: noise3D },
+    uCam: { value: new THREE.Vector3(0, EYE_Y, 0) },
+    uGlowPos: { value: new THREE.Vector3(0, CLOUD_Y, -7000) },
+    uGlow: { value: 0 },
+    uTime: { value: 0 }
+  },
+  vertexShader: /* glsl */`
+    varying vec3 vWorld;
+    void main(){
+      vWorld = (modelMatrix * vec4(position, 1.0)).xyz;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */`
+    precision highp float;
+    precision highp sampler3D;
+    layout(location = 0) out vec4 outColor;
+    varying vec3 vWorld;
+    uniform sampler3D uNoise;
+    uniform vec3  uCam;
+    uniform vec3  uGlowPos;
+    uniform float uGlow;
+    uniform float uTime;
+
+    const float CBASE   = 4200.0;
+    const float CEILMIN = 5400.0;   // 薄的地方（层云）
+    const float CTMAX   = 8200.0;   // 厚的地方（积雨云塔）
+    const float CTOP    = 8200.0;
+    const float PERIOD = 14000.0;   // 噪声贴图一格对应的世界尺寸
+    const int   NSTEP  = ${PERF.nstep};
+
+    float h21(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    float wsum(vec4 v){ return dot(v, vec4(0.40, 0.29, 0.20, 0.11)); }
+
+    /* 越远频率越低：等效 mipmap，掠射角方向不出摩尔纹 */
+    float kfac(vec3 p){
+      float dist = length(p - uCam);
+      return (1.0 / PERIOD) / (1.0 + dist / 26000.0);
+    }
+
+    /* 局部云顶高度：用主 tap 的粗通道当"塔根"。
+       粗通道密的地方云更厚 → 立起云塔，稀的地方只有薄层 */
+    float ceilAt(vec4 a){
+      return CEILMIN + clamp((a.r - 0.42) * 2.3, 0.0, 1.0) * (CTMAX - CEILMIN);
+    }
+
+    /* 主密度：0 空 / 1 浓 */
+    float densCore(vec3 p){
+      vec3 pw = (p + vec3(uTime * 34.0, -uTime * 4.0, uTime * 11.0)) * kfac(p);
+      vec4  a = texture(uNoise, pw);
+      float f = wsum(a);
+      vec4  b = texture(uNoise, pw * 2.17 + vec3(0.31, 0.19, 0.63) + vec3(0.0, 0.0, uTime * 0.004));
+      f = f * 0.74 + wsum(b) * 0.26;
+
+      float ceilY = ceilAt(a);
+      float h = (p.y - CBASE) / (ceilY - CBASE);
+      if (h < 0.0 || h > 1.0) return 0.0;
+
+      float cover = 0.35 + 0.14 * h;               // 越高越稀，云塔上部自然散开
+      float d = clamp((f - cover) * 3.0, 0.0, 1.0);
+      /* 边缘侵蚀：高频噪声啃软边，轮廓更碎更像积雨云底 */
+      float det = wsum(texture(uNoise, pw * 4.3 + vec3(0.63, 0.11, 0.37)));
+      d = clamp(d - det * 0.24 * (1.0 - d) * (1.0 - d), 0.0, 1.0);
+      d *= 1.0 - smoothstep(0.72, 1.0, h);         // 顶部柔化收口，不留硬顶
+      return d;
+    }
+
+    /* 粗密度：只取一个 tap，用于遮挡判断 */
+    float densCoarse(vec3 p){
+      vec3 pw = (p + vec3(uTime * 34.0, -uTime * 4.0, uTime * 11.0)) * kfac(p);
+      return clamp((wsum(texture(uNoise, pw)) - 0.42) * 3.0, 0.0, 1.0);
+    }
+
+    void main(){
+      vec3  rd = normalize(vWorld - uCam);
+      float up = clamp(rd.y, 0.0, 1.0);
+      vec3  zenith = vec3(0.0012, 0.0018, 0.0062);
+      vec3  horiz  = vec3(0.0072, 0.0100, 0.0215);
+      vec3  skyc   = mix(horiz, zenith, pow(up, 0.55));
+
+      if (rd.y <= 0.0015) { outColor = vec4(0.0075, 0.0105, 0.0220, 1.0); return; }
+
+      float t0 = (CBASE - uCam.y) / rd.y;
+      float t1 = (CTOP  - uCam.y) / rd.y;
+      t1 = min(t1, 200000.0);     // 再远已经被雾吃掉
+      if (t0 >= t1) { outColor = vec4(skyc, 1.0); return; }
+
+      float j  = h21(gl_FragCoord.xy + uTime * 0.5);
+      float dt = (t1 - t0) / float(NSTEP);
+
+      vec3  acc = vec3(0.0);
+      float tr  = 1.0;
+      vec3  amb = vec3(0.0030, 0.0040, 0.0092);
+
+      for (int i = 0; i < NSTEP; i++){
+        float t = t0 + (float(i) + j) * dt;
+        vec3  p = uCam + rd * t;
+        if (p.y < CBASE || p.y > CTOP) continue;
+
+        float d = densCore(p);
+        if (d < 0.02) continue;
+
+        /* 由云内光源（落雷顶端处）射来的散射光 */
+        vec3  lv = uGlowPos - p;
+        float ld = length(lv);
+        vec3  lu = lv / max(ld, 1.0);
+        float occl = densCoarse(p + lu * 420.0) * 0.58
+                   + densCoarse(p + lu * 1050.0) * 0.42
+                   + densCoarse(p + lu * 2100.0) * 0.32;
+        float hh   = clamp((p.y - CBASE) / (CTMAX - CBASE), 0.0, 1.0);
+        /* 光源在云内：只有离落雷几公里内的云底被点着，远云仍是黑的 */
+        float lit  = uGlow * 2.5 * exp(-pow(ld / 6800.0, 1.5)) * (1.0 - 0.50 * hh);
+        /* 中等密度最亮（纯密实的云心把光全吃掉了） */
+        float prof = 0.30 + 2.4 * d * (1.0 - d);
+        vec3  scat = vec3(0.52, 0.64, 1.00) * lit * prof * (0.10 + 1.05 * exp(-occl * 1.9));
+
+        float a = 1.0 - exp(-d * dt * 0.00110);
+        acc += (amb + scat) * a * tr;
+        tr  *= 1.0 - a;
+        if (tr < 0.02) break;
+      }
+
+      vec3 col = acc + skyc * tr;
+
+      /* 空气透视：掠射方向（远）的云被雾吃掉 */
+      float haze = 1.0 - exp(-t0 / 24000.0);
+      col = mix(col, vec3(0.0050, 0.0066, 0.0140), haze * 0.72);   // 远处云比天空更暗：厚云挡光
+
+      outColor = vec4(col, 1.0);
+    }
+  `,
+  side: THREE.BackSide,
+  depthWrite: false,
+  depthTest: false
+});
+
+const sky = new THREE.Mesh(new THREE.SphereGeometry(45000, 64, 40), skyMat);
+sky.renderOrder = -10;
+sky.frustumCulled = false;
+scene.add(sky);
+
+ /* ============================================================
+   2. 海面：多层方向波算法线 + 闪电的镜面高光与倒影
+   ============================================================ */
+const seaMat = new THREE.ShaderMaterial({
+  uniforms: {
+    uCam: { value: new THREE.Vector3(0, EYE_Y, 0) },
+    uGlowPos: { value: new THREE.Vector3(0, CLOUD_Y, -8000) },
+    uHit: { value: new THREE.Vector2(0, -9800) },
+    uGlow: { value: 0 },
+    uTime: { value: 0 }
+  },
+  vertexShader: /* glsl */`
+    varying vec3 vWorld;
+    void main(){
+      vWorld = (modelMatrix * vec4(position, 1.0)).xyz;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */`
+    precision highp float;
+    varying vec3 vWorld;
+    uniform vec3  uCam;
+    uniform vec3  uGlowPos;
+    uniform vec2  uHit;
+    uniform float uGlow;
+    uniform float uTime;
+
+    float hash(vec2 p){ return fract(sin(dot(p, vec2(127.1, 311.7))) * 43758.5453); }
+    float vn(vec2 p){
+      vec2 i = floor(p), f = fract(p);
+      vec2 u = f * f * (3.0 - 2.0 * f);
+      return mix(mix(hash(i), hash(i + vec2(1.0,0.0)), u.x),
+                 mix(hash(i + vec2(0.0,1.0)), hash(i + vec2(1.0,1.0)), u.x), u.y);
+    }
+
+    /* 一层方向波对水面斜率的贡献。
+       weight 按"这一层在当前距离上还能不能分辨"衰减，
+       否则远处的细浪会变成一片闪点噪声 */
+    vec2 wave(vec2 p, vec2 dir, float lambda, float speed, float steep, float d, float jit){
+      float k = 6.2831853 / lambda;
+      /* jit 把相位打乱：波脊不再是笔直的一条，避免各层干涉出规则搓板 */
+      float ph = dot(dir, p) * k + uTime * k * speed + jit;
+      float wgt = 1.0 / (1.0 + d / (lambda * 400.0));
+      return dir * (cos(ph) * steep * wgt);
+    }
+
+    /* 噪声场的一阶导数 → 混沌的碎浪斜率，没有周期性，不会叠出编织格 */
+    vec2 nslope(vec2 q){
+      float e = 0.35;
+      float n0 = vn(q);
+      float nx = vn(q + vec2(e, 0.0)) - n0;
+      float nz = vn(q + vec2(0.0, e)) - n0;
+      return vec2(nx, nz) / e;
+    }
+
+    void main(){
+      vec3  toCam = uCam - vWorld;
+      float d  = length(toCam);
+      vec3  V  = toCam / max(d, 0.001);
+      vec2  p  = vWorld.xz;
+
+      /* 猫爪风：海面上成片掠过的小粗糙区，让波不是均匀铺满 */
+      float paw = 0.62 + 0.86 * vn(p * 0.00042 + vec2(uTime * 0.0035, uTime * 0.0012));
+
+      /* 十层波：高度 hgt 与斜率 s 一起累加。
+         只算法线海面会像玻璃，高度才是明暗、白冠、浪谷的来源 */
+      float hgt = 0.0;
+      vec2  s   = vec2(0.0);
+
+      #define WV(dx, dy, lam, spd, stp, jt) { \
+        float k_  = 6.2831853 / (lam); \
+        float ph_ = dot(vec2(dx, dy), p) * k_ + uTime * k_ * (spd) + (jt); \
+        float wg_ = 1.0 / (1.0 + d / ((lam) * 400.0)); \
+        hgt += sin(ph_) * ((stp) / k_) * wg_; \
+        s   += vec2(dx, dy) * (cos(ph_) * (stp) * wg_); }
+
+      /* 三道大涌：长周期解析波，尺度够大，近处也不会看出周期 */
+      WV( 0.70, 0.71, 420.0, 9.0, 0.105, vn(p * 0.00021 + 3.3) * 5.4);
+      WV( 0.72,-0.69, 250.0, 8.0, 0.088, vn(p * 0.00034 + 7.9) * 4.8);
+      WV( 0.88, 0.47, 120.0, 6.0, 0.092, vn(p * 0.00060 + 11.3) * 4.2);
+      s *= paw; hgt *= paw;
+
+      /* 碎浪、中尺度浪：全部用噪声梯度。三层不同尺度，
+         按"当前距离还能不能分辨"分别衰减 → 近处碎、远处平 */
+      vec2 drift = vec2(uTime * 7.0, uTime * 2.6);
+
+      /* 每一层同时给"斜率"和"高度"：斜率管法线，高度管明暗和白冠 */
+      #define CHOP(scale, off, slp, hh, dd) {         vec2 qq_ = (p - drift) * (scale) + (off);         s   += nslope(qq_) * (slp) * (1.0 / (1.0 + d / (dd)));         hgt += (vn(qq_) - 0.5) * (hh) * (1.0 / (1.0 + d / (dd))); }
+      CHOP(0.052, 3.7, 0.16, 4.2, 9000.0);
+      CHOP(0.175, 17.1, 0.13, 3.0, 2600.0);
+      CHOP(0.560, 41.3, 0.10, 1.8, 900.0);
+      CHOP(1.700, 63.7, 0.07, 0.8, 320.0);
+
+      vec3 nrm = normalize(vec3(-s.x, 1.0, -s.y));
+
+      /* 白冠：浪尖翻白。用高度而不是斜率判断 → 一条条顺着风的浪脊 */
+      float hN = clamp(hgt / 9.0, -1.3, 1.3);
+      float capN = vn(p * vec2(0.0060, 0.0018) + vec2(uTime * 0.018, 0.0)) * 0.55
+                 + vn(p * 0.026 + uTime * 0.09) * 0.45;
+      float foam = smoothstep(0.70, 1.12, hN) * smoothstep(0.34, 0.86, capN);
+      foam *= 1.0 - smoothstep(1800.0, 5200.0, d);
+
+      float ct   = max(dot(nrm, V), 0.0);
+      float fres = 0.02 + 0.98 * pow(1.0 - ct, 5.0);
+
+      /* 天空的镜像：只有一个很暗的梯度（夜里没有月亮） */
+      vec3 R = reflect(-V, nrm);
+      vec3 skyRefl = mix(vec3(0.0068, 0.0092, 0.0192), vec3(0.0012, 0.0018, 0.0062),
+                         clamp(R.y, 0.0, 1.0));
+      vec3 gl3 = normalize(uGlowPos - vWorld);
+      float ag = max(dot(R, gl3), 0.0);
+      skyRefl += vec3(0.34, 0.46, 0.86) * uGlow * pow(ag, 22.0) * 0.30;
+
+      vec3 base = vec3(0.0032, 0.0056, 0.0104);
+      vec3 col  = mix(base, skyRefl, fres);
+
+      /* 浪脊亮、浪谷暗：这才是"看得见的起伏"，只靠法线是不够的 */
+      col *= 0.46 + 0.62 * clamp(0.5 + 0.5 * hN, 0.0, 1.0);
+      col *= 0.85 + 0.30 * clamp(nrm.y, 0.0, 1.0);
+
+      /* 云内闪光在水面的镜面：窄高光（闪点）+ 宽高光（整片亮起来） */
+      vec3  L  = normalize(uGlowPos - vWorld);
+      vec3  H  = normalize(L + V);
+      float nh = max(dot(nrm, H), 0.0);
+      float sp1 = pow(nh, 2000.0);
+      float sp2 = pow(nh, 40.0);
+      col += vec3(0.72, 0.84, 1.00) * uGlow * (sp1 * 6.5 + sp2 * 0.26) * (0.30 + fres);
+
+      /* 通道本身在水里的倒影：把闪电近似成一根竖直亮柱做求交，
+         所以它是被浪揉碎的、会抖的一条 */
+      vec3  Rd = R;
+      float tt = dot(vec3(uHit.x, 0.0, uHit.y) - vWorld, Rd);
+      vec3  cp = vWorld + Rd * tt;
+      float dxz = length(cp.xz - uHit);
+      float inY = step(0.0, cp.y) * step(cp.y, 4600.0);
+      float mir = smoothstep(120.0, 18.0, dxz) * inY * (0.35 + 0.65 * fres);
+      col += vec3(0.78, 0.88, 1.00) * uGlow * mir * 0.42;
+
+      /* 落点：水和通道接触处的水花与蓝光 */
+      float dh = length(vWorld.xz - uHit);
+      col += vec3(0.62, 0.78, 1.00) * uGlow * exp(-dh / 2400.0) * 0.055;
+
+      /* 白冠被闪光照到才看得见（夜里本来没光） */
+      col += vec3(0.66, 0.73, 0.88) * foam * (0.06 + uGlow * 0.95);
+
+      /* 远处收进雾里，和天空在地平线上无缝 */
+      vec3 fogc = vec3(0.0072, 0.0100, 0.0215) * 1.06;
+      col = mix(col, fogc, 1.0 - exp(-d / 24000.0));
+
+      gl_FragColor = vec4(col, 1.0);
+    }
+  `,
+  depthWrite: true
+});
+
+const sea = new THREE.Mesh(new THREE.CircleGeometry(70000, 128), seaMat);
+sea.rotation.x = -Math.PI / 2;
+sea.position.y = 0;
+scene.add(sea);
+
+/* ============================================================
+   3.5 雨丝：只在被闪电照亮时才看得见（夜里本来没有光）
+   ============================================================ */
+const RAIN_N = PERF.rain;
+const rainGeo = new THREE.BufferGeometry();
+(function buildRain() {
+  const pos = new Float32Array(RAIN_N * 6);
+  const base = new Float32Array(RAIN_N * 2);
+  const tail = new Float32Array(RAIN_N * 2);
+  const spd = new Float32Array(RAIN_N * 2);
+
+  for (let i = 0; i < RAIN_N; i++) {
+    const x = rnd(-1500, 1500);
+    const z = rnd(-2400, 400);
+    const y = rnd(0, 1500);
+    const s = rnd(0.9, 2.3);
+    for (let k = 0; k < 2; k++) {
+      const o = i * 2 + k;
+      pos[o * 3] = x;
+      pos[o * 3 + 1] = 0;
+      pos[o * 3 + 2] = z;
+      base[o] = y;
+      tail[o] = k;
+      spd[o] = s;
+    }
+  }
+  rainGeo.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  rainGeo.setAttribute('aBase', new THREE.BufferAttribute(base, 1));
+  rainGeo.setAttribute('aTail', new THREE.BufferAttribute(tail, 1));
+  rainGeo.setAttribute('aSpeed', new THREE.BufferAttribute(spd, 1));
+})();
+
+const rainMat = new THREE.ShaderMaterial({
+  uniforms: {
+    uTime: { value: 0 },
+    uLit: { value: 0 },
+    uColor: { value: new THREE.Color(0xa8c0ff) }
+  },
+  vertexShader: /* glsl */`
+    attribute float aBase;
+    attribute float aTail;
+    attribute float aSpeed;
+    uniform float uTime;
+    varying float vFade;
+    void main(){
+      float y = mod(aBase - uTime * aSpeed * 900.0, 1500.0);
+      vec3 p = position;
+      p.y = y - 130.0 - aTail * 46.0;
+      vec4 mv = modelViewMatrix * vec4(p, 1.0);
+      float dz = -mv.z;
+      vFade = smoothstep(45.0, 160.0, dz) * exp(-dz / 2100.0);
+      gl_Position = projectionMatrix * mv;
+    }
+  `,
+  fragmentShader: /* glsl */`
+    uniform vec3 uColor;
+    uniform float uLit;
+    varying float vFade;
+    void main(){
+      if (vFade < 0.01) discard;
+      gl_FragColor = vec4(uColor, uLit * vFade * 0.045);
+    }
+  `,
+  transparent: true,
+  depthWrite: false,
+  blending: THREE.AdditiveBlending
+});
+
+const rain = new THREE.LineSegments(rainGeo, rainMat);
+rain.frustumCulled = false;
+scene.add(rain);
+
+/* ============================================================
+   4. 闪电：三维分形（z 方向有抖动 → 不是一张扁片）
+   ============================================================ */
+const pointVert = /* glsl */`
+  attribute float aSize;
+  attribute float aAlpha;
+  varying float vAlpha;
+  uniform float uScale;
+  uniform float uSize;
+  void main(){
+    vAlpha = aAlpha;
+    vec4 mv = modelViewMatrix * vec4(position, 1.0);
+    gl_PointSize = clamp(aSize * uSize * uScale / max(1.0, -mv.z), 1.0, 64.0);
+    gl_Position = projectionMatrix * mv;
+  }
+`;
+const pointFrag = /* glsl */`
+  uniform vec3  uColor;
+  uniform vec3  uFogColor;
+  uniform float uFogMix;
+  uniform float uOpacity;
+  varying float vAlpha;
+  void main(){
+    vec2 c = gl_PointCoord - 0.5;
+    float d = dot(c, c);
+    float a = exp(-d * 17.0);
+    if (a < 0.012) discard;
+    // 空气透视：10km 外隔着雨幕，颜色往雾色偏、对比被削
+    vec3 col = mix(uColor, uFogColor, uFogMix);
+    gl_FragColor = vec4(col, a * vAlpha * uOpacity * (1.0 - uFogMix * 0.40));
+  }
+`;
+
+// uSize 单位 = 米
+const FOG_COLOR = new THREE.Color(0x33425f);
+const LAYERS = [
+  { color: new THREE.Color(0x7d95d0), size: 680, opacity: 0.030, fog: 0.85 }, // 雾散射光团
+  { color: new THREE.Color(0x27348f), size: 260, opacity: 0.115, fog: 0.55 },
+  { color: new THREE.Color(0x6d8bff), size: 78,  opacity: 0.26,  fog: 0.30 },
+  { color: new THREE.Color(0xffffff), size: 30,  opacity: 1.00,  fog: 0.10 }
+];
+
+function makeLayerMaterial(cfg, uScale, rad, fogMul) {
+  return new THREE.ShaderMaterial({
+    uniforms: {
+      uColor: { value: cfg.color },
+      uSize: { value: cfg.size * (rad == null ? 1 : rad) },
+      uOpacity: { value: 0 },
+      uScale: { value: uScale },
+      uFogColor: { value: FOG_COLOR },
+      uFogMix: { value: (cfg.fog || 0) * (fogMul == null ? 1 : fogMul) }
+    },
+    vertexShader: pointVert,
+    fragmentShader: pointFrag,
+    transparent: true,
+    depthWrite: false,
+    depthTest: true,
+    blending: THREE.AdditiveBlending
+  });
+}
+
+function midpoint(a, b, disp, depth, out, wobble) {
+  if (depth <= 0) { out.push(b.clone()); return; }
+  const mid = a.clone().lerp(b, 0.5);
+  const dir = new THREE.Vector3().subVectors(b, a);
+  const perp = new THREE.Vector3(-dir.y, dir.x, 0).normalize();
+  mid.addScaledVector(perp, (Math.random() * 2 - 1) * disp);
+  mid.z += (Math.random() * 2 - 1) * wobble;
+  midpoint(a, mid, disp * 0.52, depth - 1, out, wobble * 0.55);
+  midpoint(mid, b, disp * 0.52, depth - 1, out, wobble * 0.55);
+}
+
+function fractalPath(a, b, disp0, depth, wobble) {
+  const pts = [a.clone()];
+  midpoint(a, b, disp0, depth, pts, wobble || 0);
+  return pts;
+}
+
+function resample(path, step) {
+  const out = [];
+  for (let i = 0; i < path.length - 1; i++) {
+    const a = path[i], b = path[i + 1];
+    const n = Math.max(1, Math.ceil(a.distanceTo(b) / step));
+    for (let k = 0; k < n; k++) out.push(a.clone().lerp(b, k / n));
+  }
+  out.push(path[path.length - 1].clone());
+  return out;
+}
+
+function buildBoltGeometry(trunk, branches, step) {
+  const pos = [], size = [], alpha = [];
+
+  function push(pts, w, alphaFn, sizeFn) {
+    const n = pts.length;
+    for (let i = 0; i < n; i++) {
+      const t = i / (n - 1 || 1);
+      pos.push(pts[i].x, pts[i].y, pts[i].z);
+      size.push(sizeFn ? w * sizeFn(t) : w);
+      alpha.push(alphaFn(t));
+    }
+  }
+
+  push(resample(trunk, step), 1.0,
+    t => Math.min(1, Math.max(0, (t - 0.12) / 0.18)),
+    t => 0.70 + 0.55 * t);
+
+  for (const br of branches) {
+    push(resample(br.path, step * 0.5), br.w, t => 1.0 - 0.86 * Math.pow(t, 1.35));
+  }
+
+  const g = new THREE.BufferGeometry();
+  g.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
+  g.setAttribute('aSize', new THREE.Float32BufferAttribute(size, 1));
+  g.setAttribute('aAlpha', new THREE.Float32BufferAttribute(alpha, 1));
+  return g;
+}
+
+const blastTex = (function () {
+  const s = 256;
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = s;
+  const c = cv.getContext('2d');
+  const g = c.createRadialGradient(s / 2, s / 2, 0, s / 2, s / 2, s / 2);
+  g.addColorStop(0, 'rgba(255,255,255,1)');
+  g.addColorStop(0.22, 'rgba(205,225,255,0.55)');
+  g.addColorStop(0.58, 'rgba(110,140,255,0.13)');
+  g.addColorStop(1, 'rgba(40,60,160,0)');
+  c.fillStyle = g;
+  c.fillRect(0, 0, s, s);
+  const t = new THREE.CanvasTexture(cv);
+  t.colorSpace = THREE.SRGBColorSpace;
+  return t;
+})();
+
+let uScaleValue = 1;
+
+/* 三类落雷：近的穿屏而过、中的立在海上、远的被雨幕吃掉。
+   z 是落点的世界 z（负数=远处）；rad 缩放外面几层光晕，
+   避免近雷那层 680 米的雾光糊满整屏。 */
+const KIND = {
+  near: { z: [-620, -1150], rad: 0.28, fog: 0.07, bright: 0.92, xs: 0.40, halo: 0.46 },
+  mid:  { z: [-3400, -5800], rad: 0.82, fog: 0.52, bright: 0.98, xs: 0.50, halo: 0.88 },
+  far:  { z: [-8000, -11200], rad: 1.00, fog: 1.00, bright: 0.80, xs: 0.62, halo: 1.00 }
+};
+
+function createStrike(opt) {
+  opt = opt || {};
+  const kind = opt.kind || 'far';
+  const K = KIND[kind] || KIND.far;
+
+  const zLand = opt.z != null ? opt.z : rnd(K.z[0], K.z[1]);
+  const zAbs = Math.abs(zLand);
+
+  /* 手机竖屏时水平视场会窄到 20°~30°，固定按距离比例撒 x 会让近雷跑出画外。
+     这里按"屏幕当前的水平半宽正切"来定，再留一点边距。 */
+  const hTan = Math.tan(THREE.MathUtils.degToRad(camera.fov) / 2) * camera.aspect;
+  const xs = Math.min(K.xs, Math.max(0.075, hTan * 0.55));
+  const xLand = opt.x != null ? opt.x : rnd(-zAbs * xs, zAbs * xs);
+  const xTop = xLand + rnd(-zAbs * 0.085, zAbs * 0.085);
+
+  const zTop = zLand + rnd(-zAbs * 0.075, zAbs * 0.075);
+
+  const top = new THREE.Vector3(xTop, CLOUD_Y, zTop);
+  const land = new THREE.Vector3(xLand, 10, zLand);
+
+  const span = top.distanceTo(land);
+  const near = kind === 'near';
+  /* 近雷多走两级分形（10 层 vs 8 层）：它画内只剩主干最下部，
+     而那一段正好是位移最小的末端，层数不够就是一根直杆。
+     同样用中点位移，不用正弦 —— 正弦是在用规则去假装不规则。 */
+  const trunk = fractalPath(top, land, span * (near ? 0.058 : 0.10), near ? 10 : 8, span * 0.035);
+
+  const branches = [];
+  const count = 5 + Math.floor(Math.random() * 5);
+  /* 一道雷在画内能不能看见枝条，取决于枝条长在主干哪一段。
+     近雷只有最下面 8% 在画面里，所以枝条起点也得压到那里，
+     长度按 620~1150 米的视距取（2%~6% span，横跨 8°~22°）。 */
+  const tMin = near ? 0.80 : 0.10;
+  const tMax = near ? 0.995 : 0.85;
+  const lenK = near ? [0.020, 0.062] : [0.10, 0.30];
+  for (let i = 0; i < count; i++) {
+    const idx = Math.floor(trunk.length * rnd(tMin, tMax));
+    const p = trunk[idx];
+    const q = trunk[Math.min(idx + 2, trunk.length - 1)];
+
+    const base = Math.atan2(q.y - p.y, q.x - p.x);
+    const ang = base + (Math.random() < 0.5 ? -1 : 1) * rnd(0.45, 1.15);
+    const len = span * rnd(lenK[0], lenK[1]);
+
+    const end = new THREE.Vector3(
+      p.x + Math.cos(ang) * len,
+      p.y + Math.sin(ang) * len,
+      p.z + rnd(-len * 0.12, len * 0.12)
+    );
+    const path = fractalPath(p.clone(), end, len * 0.15, 4, len * 0.05);
+    branches.push({ path, w: rnd(0.28, 0.52) });
+
+    if (Math.random() < 0.7) {
+      const k = Math.floor(path.length * rnd(0.4, 0.9));
+      const a2 = path[k];
+      const b2 = path[Math.min(k + 2, path.length - 1)];
+      const g2 = Math.atan2(b2.y - a2.y, b2.x - a2.x) + (Math.random() < 0.5 ? -1 : 1) * rnd(0.4, 1.0);
+      const l2 = len * rnd(0.35, 0.7);
+      branches.push({
+        path: fractalPath(
+          a2.clone(),
+          new THREE.Vector3(a2.x + Math.cos(g2) * l2, a2.y + Math.sin(g2) * l2, a2.z + rnd(-l2 * 0.1, l2 * 0.1)),
+          l2 * 0.15, 3, l2 * 0.04
+        ),
+        w: rnd(0.15, 0.28)
+      });
+    }
+  }
+
+  const geo = buildBoltGeometry(trunk, branches, near ? Math.max(2.6, span / 1800) : Math.max(6, span / 900));
+  const mats = LAYERS.map(cfg => makeLayerMaterial(cfg, uScaleValue, K.rad, K.fog));
+
+  const group = new THREE.Group();
+  mats.forEach(m => {
+    const pts = new THREE.Points(geo, m);
+    pts.frustumCulled = false;
+    group.add(pts);
+  });
+  scene.add(group);
+
+  const bs = Math.max(0.085, zAbs / 9800);
+  const blast = new THREE.Sprite(new THREE.SpriteMaterial({
+    map: blastTex,
+    color: 0x8fb0ff,
+    blending: THREE.AdditiveBlending,
+    depthWrite: false,
+    transparent: true,
+    opacity: 0
+  }));
+  blast.position.set(xLand, 6, zLand);
+  blast.scale.set(1600 * bs, 520 * bs, 1);
+  scene.add(blast);
+
+  const haloMul = K.halo == null ? 1 : K.halo;
+  const opac = LAYERS.map((c, i) => c.opacity * (i < 3 ? haloMul : 1));
+
+  return {
+    group, geo, mats, blast, opac,
+    kind, x: xLand, z: zLand,
+    born: 0, phase: opt.phase || 0,
+    bright: K.bright,
+    glowPos: new THREE.Vector3(xTop, CLOUD_Y, zTop),
+    groundPos: new THREE.Vector3(xLand, 0, zLand)
+  };
+}
+
+/* ============================================================
+   5. 后处理
+   ============================================================ */
+const composer = new EffectComposer(renderer);
+composer.addPass(new RenderPass(scene, camera));
+
+
+const bloom = new UnrealBloomPass(
+  new THREE.Vector2(window.innerWidth, window.innerHeight),
+  0.46,
+  0.32,
+  0.62
+);
+composer.addPass(bloom);
+
+const noiseTex = (function () {
+  const s = 256;
+  const cv = document.createElement('canvas');
+  cv.width = cv.height = s;
+  const c = cv.getContext('2d');
+  const img = c.createImageData(s, s);
+  for (let i = 0; i < img.data.length; i += 4) {
+    const v = 128 + (Math.random() * 2 - 1) * 127;
+    img.data[i] = img.data[i + 1] = img.data[i + 2] = v;
+    img.data[i + 3] = 255;
+  }
+  c.putImageData(img, 0, 0);
+  const t = new THREE.CanvasTexture(cv);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.colorSpace = THREE.NoColorSpace;
+  return t;
+})();
+
+const GrainShader = {
+  uniforms: {
+    tDiffuse: { value: null },
+    uNoise: { value: null },
+    uTime: { value: 0 },
+    uAmount: { value: 0.045 }
+  },
+  vertexShader: /* glsl */`
+    varying vec2 vUv;
+    void main(){
+      vUv = uv;
+      gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    }
+  `,
+  fragmentShader: /* glsl */`
+    uniform sampler2D tDiffuse;
+    uniform sampler2D uNoise;
+    uniform float uTime;
+    uniform float uAmount;
+    varying vec2 vUv;
+    void main(){
+      vec4 t = texture2D(tDiffuse, vUv);
+      float n = texture2D(uNoise, vUv * 7.0 + vec2(uTime * 0.003, uTime * 0.0017)).r - 0.5;
+      float lum = dot(t.rgb, vec3(0.299, 0.587, 0.114));
+      t.rgb += n * uAmount * mix(0.30, 1.0, clamp(lum * 3.0, 0.0, 1.0));
+      float d = length(vUv - 0.5);
+      t.rgb *= 1.0 - smoothstep(0.52, 0.98, d) * 0.62;
+      gl_FragColor = t;
+    }
+  `
+};
+GrainShader.uniforms.uNoise.value = noiseTex;
+const grainPass = new ShaderPass(GrainShader);
+composer.addPass(grainPass);
+composer.addPass(new OutputPass());
+
+/* ============================================================
+   6. 频闪
+   ============================================================ */
+const FLICKER = [1, 0.16, 0.92, 0.08, 0.75, 0.30, 0.52, 0.12];
+const STEP = 46;
+const TAIL_BASE = 0.12;
+const TAIL_TAU = 380;
+
+function flashAt(age) {
+  if (age < 0) return 0;
+  const i = Math.floor(age / STEP);
+  if (i < FLICKER.length) return FLICKER[i];
+  const tail = age - FLICKER.length * STEP;
+  if (tail < 0) return 0;
+  return TAIL_BASE * Math.exp(-tail / TAIL_TAU);
+}
+
+/* ============================================================
+   7. 循环
+   ============================================================ */
+let strikes = [];
+let nextAt = 900;
+let paused = false;
+
+function disposeStrike(s) {
+  if (!s) return;
+  scene.remove(s.group);
+  scene.remove(s.blast);
+  s.geo.dispose();
+  s.mats.forEach(m => m.dispose());
+  s.blast.material.dispose();
+}
+
+function clearStrikes() {
+  strikes.forEach(disposeStrike);
+  strikes = [];
+}
+
+function spawnOne(kind, delay) {
+  const K = KIND[kind] || KIND.far;
+  const z = rnd(K.z[0], K.z[1]);
+  const st = createStrike({ kind, z });
+  st.born = performance.now() + (delay || 0);
+  strikes.push(st);
+  return st;
+}
+
+/* 一次"雷击事件"里可以同时有 1~3 道：远雷几乎每次都来，
+   近雷少（约三成），这样近处突然一道才会吓人一跳。 */
+function spawnBurst() {
+  const r = Math.random();
+  let kinds;
+  if (r < 0.30) {
+    kinds = ['far'];
+    if (Math.random() < 0.5) kinds.push('far');
+  } else if (r < 0.68) {
+    kinds = ['mid'];
+    if (Math.random() < 0.55) kinds.push(Math.random() < 0.60 ? 'far' : 'near');
+  } else {
+    kinds = ['near'];
+    if (Math.random() < 0.50) kinds.push('far');
+  }
+  kinds.forEach((k, i) => spawnOne(k, i * rnd(70, 230)));
+}
+
+function applyFlash(t) {
+  let dom = null, domW = 0, any = 0;
+
+  for (const st of strikes) {
+    const age = (t - st.born) + st.phase;
+    const k = Math.max(0, Math.min(1.3, flashAt(age) * st.bright));
+    st.mats.forEach((m, i) => { m.uniforms.uOpacity.value = st.opac[i] * k; });
+    st.blast.material.opacity = Math.min(1, k * 0.55);
+    any = Math.max(any, k > 0.02 ? 1 : 0);
+    /* 近雷对海面和天空的照明远强于远雷（按距离加权） */
+    const w = k * (0.5 + 0.5 * Math.min(4, 9800 / Math.abs(st.z)) / 4);
+    if (w > domW) { domW = w; dom = st; }
+  }
+
+  if (!dom) {
+    skyMat.uniforms.uGlow.value = 0;
+    seaMat.uniforms.uGlow.value = 0;
+    bloom.strength = 0.42;
+    rainMat.uniforms.uLit.value = 0.25;
+    return;
+  }
+
+  const kg = Math.min(1.35, domW);
+  skyMat.uniforms.uGlow.value = kg;
+  skyMat.uniforms.uGlowPos.value.copy(dom.glowPos);
+  seaMat.uniforms.uGlow.value = kg;
+  seaMat.uniforms.uHit.value.set(dom.groundPos.x, dom.groundPos.z);
+  bloom.strength = 0.42 + kg * 0.30;
+  rainMat.uniforms.uLit.value = 0.25 + kg * 1.15;
+}
+
+function render(t) {
+  skyMat.uniforms.uTime.value = t * 0.001;
+  grainPass.uniforms.uTime.value = t * 0.001;
+  rainMat.uniforms.uTime.value = t * 0.001;
+  skyMat.uniforms.uCam.value.copy(camera.position);
+  seaMat.uniforms.uCam.value.copy(camera.position);
+  seaMat.uniforms.uGlowPos.value.copy(skyMat.uniforms.uGlowPos.value);
+  seaMat.uniforms.uTime.value = t * 0.001;
+  composer.render();
+}
+
+function loop() {
+  requestAnimationFrame(loop);
+  if (paused) return;
+
+  const t = performance.now();
+
+  if (t >= nextAt) {
+    spawnBurst();
+    nextAt = t + rnd(2600, 7200);
+  }
+
+  for (let i = strikes.length - 1; i >= 0; i--) {
+    if (t - strikes[i].born > 2600) {
+      disposeStrike(strikes[i]);
+      strikes.splice(i, 1);
+    }
+  }
+
+  applyFlash(t);
+  render(t);
+  watchPerf(t);
+}
+
+/* ============================================================
+   8. 事件 / 尺寸 / 调试
+   ============================================================ */
+/* 竖屏时水平视场只剩 2atan(tan(21°)*0.46)=20°，闪电会被裁掉两边。
+   这里给水平半宽正切一个下限（0.30，约等于 33° 水平视场），竖屏就把
+   垂直视场撑到 66° —— 横屏时这条规则不触发，构图和原来完全一样。 */
+const H_TAN_MIN = 0.30;
+
+function fitCamera() {
+  const w = canvas.clientWidth || window.innerWidth;
+  const h = canvas.clientHeight || window.innerHeight;
+  const aspect = w / h;
+
+  const vHalf = Math.max(
+    Math.tan(THREE.MathUtils.degToRad(FOV) / 2),
+    H_TAN_MIN / Math.max(aspect, 0.30)
+  );
+  camera.fov = Math.min(82, THREE.MathUtils.radToDeg(2 * Math.atan(vHalf)));
+  camera.aspect = aspect;
+  camera.updateProjectionMatrix();
+
+  renderer.setPixelRatio(Math.min(PERF.dpr, window.devicePixelRatio || 1));
+  renderer.setSize(w, h, false);
+  if (composer.setPixelRatio) composer.setPixelRatio(renderer.getPixelRatio());
+  composer.setSize(w, h);
+  bloom.setSize(w, h);
+
+  const bufH = renderer.getDrawingBufferSize(new THREE.Vector2()).y;
+  uScaleValue = bufH / (2 * vHalf);
+  strikes.forEach(st => st.mats.forEach(m => { m.uniforms.uScale.value = uScaleValue; }));
+}
+
+function onResize() { fitCamera(); }
+window.addEventListener('resize', onResize);
+window.addEventListener('orientationchange', () => setTimeout(onResize, 140));
+onResize();
+
+canvas.addEventListener('pointerdown', () => { spawnOne(Math.random() < 0.4 ? 'near' : 'mid', 0); });
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space') { e.preventDefault(); spawnOne('near', 0); spawnOne('far', 120); }
+});
+
+const hintEl = document.getElementById('hint');
+if (hintEl) hintEl.textContent = COARSE ? '轻触屏幕唤雷' : '点击唤雷 · 空格连击';
+
+/* 帧时间监测：连掉 90 帧就自己把像素比降到 1.0（手机上很常见） */
+let _lastT = 0, _slow = 0;
+function watchPerf(t) {
+  if (_lastT) {
+    const dt = t - _lastT;
+    _slow = dt > 34 ? _slow + 1 : Math.max(0, _slow - 1);
+    if (_slow > 90 && renderer.getPixelRatio() > 1.0) {
+      PERF.dpr = 1.0;
+      fitCamera();
+      _slow = 0;
+    }
+  }
+  _lastT = t;
+}
+
+setTimeout(() => {
+  const h = document.getElementById('hint');
+  if (h) h.style.opacity = '0';
+}, 4200);
+
+const TIME0 = performance.now();   // 固定时间基准：同一 tSec 渲染结果完全一致
+window.__peak = function (x, tSec) {
+  paused = true;
+  clearStrikes();
+  /* 固定三道（远/中/近）用于出图：近雷在画面里穿过去，远雷只剩一点点 */
+  /* x 不再写死：交给 createStrike 按当前屏幕的水平视场撒点，
+     否则竖屏时固定的 x 会把中雷送到画外。 */
+  const a = createStrike({ kind: 'far',  z: -9600 });
+  const b = createStrike({ kind: 'mid',  z: -4600 });
+  const c = createStrike({ kind: 'near', z: -900, x: x != null ? x : 120 });
+  const base = TIME0 + (tSec || 0) * 1000;
+  a.born = base - 760; b.born = base - 470; c.born = base;  // 让近雷在峰值、其余两道在余辉里
+  strikes = [a, b, c];
+  applyFlash(base);
+  render(base);
+};
+window.__play = function () { paused = false; };
+// 不重新落雷，只按指定时刻重绘（用来验证云是否真的在动）
+window.__redrawAt = function (tSec) { render(TIME0 + (tSec || 0) * 1000); };
+
+loop();
+</script>
+</body>
+</html>
