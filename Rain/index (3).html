@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover" />
+<title>Three.js Realistic Rain</title>
+<style>
+  /* 关键：canvas 固定铺满视口，尺寸由 dvh 决定，不参与页面流 */
+  html, body {
+    margin: 0;
+    height: 100%;
+    background: #0b0d16;
+    overflow: hidden;
+  }
+  body { height: 100vh; height: 100dvh; -webkit-text-size-adjust: 100%; }
+  #rain {
+    position: fixed;
+    inset: 0;
+    display: block;
+    width: 100%;
+    height: 100%;
+    touch-action: none;                 /* 手机上不触发双击缩放/下拉刷新 */
+    -webkit-tap-highlight-color: transparent;
+  }
+  #fallback {
+    position: fixed; inset: 0; display: none;
+    align-items: center; justify-content: center; text-align: center;
+    color: #7f8aa8; font: 14px/1.8 system-ui, sans-serif; padding: 24px;
+  }
+</style>
+</head>
+<body>
+<div id="fallback">这台设备的浏览器没有开启 WebGL2，无法显示雨景。</div>
+
+<script src="three.js"></script>
+<script>
+(function () {
+  /* ---------------- 设备档：手机上雨点少一半、像素比封顶 1.5 ---------------- */
+  var COARSE = (window.matchMedia && matchMedia('(pointer: coarse)').matches) ||
+               /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent);
+
+  var RAIN_COUNT = COARSE ? 6000 : 15000;   // 原来固定 15000，手机上每帧改 1.5 万个顶点会掉帧
+  var DPR_MAX    = COARSE ? 1.5 : 2;
+
+  var scene, camera, renderer, flash, rain, rainGeo, cloudParticles = [], cloudMaterial;
+  var lastW = 0, lastH = 0;
+
+  function init() {
+    scene = new THREE.Scene();
+    scene.fog = new THREE.FogExp2(0x11111f, 0.002);
+
+    camera = new THREE.PerspectiveCamera(60, 1, 1, 1000);
+    camera.position.z = 1;
+    camera.rotation.x = 1.16;
+    camera.rotation.y = -0.12;
+    camera.rotation.z = 0.27;
+
+    scene.add(new THREE.AmbientLight(0x555555));
+
+    var directionalLight = new THREE.DirectionalLight(0xffeedd);
+    directionalLight.position.set(0, 0, 1);
+    scene.add(directionalLight);
+
+    flash = new THREE.PointLight(0x062d89, 30, 500, 1.7);
+    flash.position.set(200, 300, 100);
+    scene.add(flash);
+
+    try {
+      renderer = new THREE.WebGLRenderer({ antialias: false, powerPreference: 'high-performance' });
+    } catch (e) {
+      document.getElementById('fallback').style.display = 'flex';
+      return;
+    }
+    renderer.domElement.id = 'rain';
+    renderer.setClearColor(scene.fog.color);
+    document.body.appendChild(renderer.domElement);
+
+    fit();
+
+    rainGeo = new THREE.Geometry();
+    for (var i = 0; i < RAIN_COUNT; i++) {
+      var drop = new THREE.Vector3(
+        Math.random() * 400 - 200,
+        Math.random() * 500 - 250,
+        Math.random() * 400 - 200
+      );
+      drop.velocity = 0;
+      rainGeo.vertices.push(drop);
+    }
+    rain = new THREE.Points(rainGeo, new THREE.PointsMaterial({
+      color: 0xaaaaaa, size: 0.1, transparent: true
+    }));
+    scene.add(rain);
+
+    new THREE.TextureLoader().load('smoke.png', function (texture) {
+      var cloudGeo = new THREE.PlaneBufferGeometry(500, 500);
+      cloudMaterial = new THREE.MeshLambertMaterial({ map: texture, transparent: true });
+
+      for (var p = 0; p < 25; p++) {
+        var cloud = new THREE.Mesh(cloudGeo, cloudMaterial);
+        cloud.position.set(
+          Math.random() * 800 - 400,
+          500,
+          Math.random() * 500 - 450
+        );
+        cloud.rotation.x = 1.16;
+        cloud.rotation.y = -0.12;
+        cloud.rotation.z = Math.random() * 360;
+        cloud.material.opacity = 0.6;
+        cloudParticles.push(cloud);
+        scene.add(cloud);
+      }
+      animate();
+    }, undefined, function () {
+      /* 贴图加载失败也要让雨落下来 */
+      animate();
+    });
+
+    /* ---------------- 自适应：窗口、转屏、移动端地址栏收放都算 ---------------- */
+    window.addEventListener('resize', fit);
+    window.addEventListener('orientationchange', function () { setTimeout(fit, 150); });
+    if (window.visualViewport) window.visualViewport.addEventListener('resize', fit);
+    if (window.ResizeObserver) new ResizeObserver(fit).observe(renderer.domElement);
+  }
+
+  function fit() {
+    if (!renderer) return;
+    var el = renderer.domElement;
+    var w = el.clientWidth || window.innerWidth || 1;
+    var h = el.clientHeight || window.innerHeight || 1;
+    if (w === lastW && h === lastH) return;      // 地址栏抖动时避免反复重建画布
+    lastW = w; lastH = h;
+
+    var aspect = w / h;
+    camera.aspect = aspect;
+
+    /* 竖屏时水平视场被 aspect 压窄到 2atan(tan30° × 0.46) ≈ 30°，
+       两侧会露出云的空白，所以往上补一点垂直视场，上限 80°。 */
+    camera.fov = aspect >= 1 ? 60 : Math.min(80, 60 + (1 - aspect) * 30);
+    camera.updateProjectionMatrix();
+
+    renderer.setPixelRatio(Math.min(DPR_MAX, window.devicePixelRatio || 1));
+    renderer.setSize(w, h, false);                // false：CSS 尺寸交给样式表，别被 px 覆盖
+  }
+
+  function animate() {
+    requestAnimationFrame(animate);
+
+    for (var i = 0; i < cloudParticles.length; i++) {
+      cloudParticles[i].rotation.z -= 0.002;
+    }
+
+    var verts = rainGeo.vertices;
+    for (var j = 0; j < verts.length; j++) {
+      var p = verts[j];
+      p.velocity -= 0.1 + Math.random() * 0.1;
+      p.y += p.velocity;
+      if (p.y < -200) { p.y = 200; p.velocity = 0; }
+    }
+    rainGeo.verticesNeedUpdate = true;
+    rain.rotation.y += 0.002;
+
+    if (Math.random() > 0.93 || flash.power > 100) {
+      if (flash.power < 100) {
+        flash.position.set(
+          Math.random() * 400,
+          300 + Math.random() * 200,
+          100
+        );
+      }
+      flash.power = 50 + Math.random() * 500;
+    }
+
+    renderer.render(scene, camera);
+  }
+
+  init();
+})();
+</script>
+</body>
+</html>
